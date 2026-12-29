@@ -29,7 +29,7 @@
   &nbsp;
   <a href="https://arxiv.org/abs/2605.18733"><img src="https://img.shields.io/static/v1?label=arXiv&message=2605.18733&color=red&logo=arxiv"></a>
   &nbsp;
-  <a href="https://huggingface.co/Eddie0521/IAMFlow"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-orange"></a>
+  <a href="https://huggingface.co/Eddie0521/IAMFlow-FP8"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-orange"></a>
 </p>
 
 ## 📷 Introduction
@@ -70,13 +70,6 @@ conda activate NarraStream-Bench
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 ```
-Install a matched torch/torchvision/torchaudio trio. LanguageBind uses lower
-bounds, not an older CUDA stack. CPU regression environment: Python 3.12.7,
-torch 2.12.0, torchvision 0.27.0 (macOS ARM). The cu128 command above is an
-installation example, not a claim of CUDA or full-backbone validation.
-Run synthetic tests with `python -m unittest discover -s tests -v`.
-
-
 
 ### 2. Download checkpoints
 Download the metric backbones and auxiliary weights:
@@ -103,23 +96,11 @@ your_dataset/
     ├── sample_1.mp4
     └── ...
 ```
-Each line follows the six-segment format of `prompt/streambench_324.jsonl`:
+Each line in prompt.jsonl should contain one sample:
 ```json
-{"prompts":["A cyclist stops.","She parks.","She enters a shop.","She buys water.","She returns.","She rides away."]}
+{"prompts": ["segment prompt 1", "segment prompt 2", "segment prompt 3"]}
 ```
-Use zero-based global IDs in `sample_0.mp4` or `rank2-14-name.mp4` (sample 14,
-not rank-local index 14). Mixed schemes, duplicate IDs, gaps and count
-mismatches fail. Other names use natural order; use an explicit mapping
-when that order is not the prompt order.
-
-Pass `--manifest mapping.jsonl` (one object per line) or a JSON array.
-Each object has integer `sample_id`, `video_path` relative to the video directory,
-`prompt_hash` and optionally five strictly increasing zero-based `switch_frames`
-(first frame of the next event in the source video). Compute the hash as
-`hashlib.sha256(json.dumps(prompts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()`.
-The mapping must cover the video directory exactly. `--allow-partial` is
-diagnostic only: indexed missing samples can be skipped and unpaired tail
-segments are trimmed. Reprocess old eval files to supply expected counts.
+The number of videos must match the number of prompt samples. If videos are not named as sample_0.mp4, sample_1.mp4, ..., NarraStream-Bench will read all supported video files in natural sorted order.
 
 
 ### 3. Run the command
@@ -127,7 +108,7 @@ segments are trimmed. Reprocess old eval files to supply expected counts.
 bash scripts/run_narrastream_bench.sh \
   --run-name my_eval \
   --video-dir your_dataset/video \
-  --prompts prompt/streambench_324.jsonl \
+  --prompts your_dataset/prompt.jsonl \
   --gpu-id 0
 ```
 ### 4. See the output
@@ -149,50 +130,11 @@ runs/<run-name>/
     └── artifacts/
 ```
 The main files to inspect are:
-- results_latest.json: updated at start, metric boundaries and completion even without `--resume`. Resume reuses only matching inputs and settings; segments and videos are fingerprinted by resolved path, size and nanosecond mtime. Use a new run when preserving those attributes while replacing files.
-- steps/: per-metric checkpoints (disable via Python CLI `--no-step-snapshots`); only the latest snapshot is used by default for resume.
+- results_latest.json: latest resumable snapshot, updated after each metric.
 - results_YYYYMMDD_HHMMSS.json: final timestamped result file.
 - processed/eval_data.json: preprocessed segment metadata.
 
-Only a completed non-diagnostic run with all eleven nonempty metrics and no
-failed samples gets a total. Inspect `aggregated.metric_coverage` for valid,
-omitted and failed sample counts and failure rates. CAC/CLC may omit samples
-without eligible comparisons. EG counts a failed segment against its whole
-sample; an explicitly empty entity list is neutral (0.5). EG uses percentages
-by default; `legacy_fraction: true` selects fractional EG scores. VLM live
-responses require structured JSON; scalar responses are only migrated from
-caches tagged `parse_mode: legacy_score`.
 
-### Protocol controls
-
-The shell and evaluation CLI accept `--vlm-model` (visual scoring),
-`--mllm-model` (CAC/CLC) and `--planner-model` (weights and default entity
-extraction). Set endpoints under `services` in YAML. Results list the active
-models and endpoints in `judge_channels`. Chinese templates live in
-`utils/{prompt_weight_planner,mllm_utils,entity_extraction,vlm_score_utils}.py`
-and `metrics/instruction/entity_grounding.py` under `narrastream_bench/`.
-Keep the language and model configuration fixed across comparisons.
-The planner requires JSON integers 1–100; its cache records actual attempts
-and retries. The application owns retries (no hidden SDK retries). Exhaustion
-is an error, not permission to silently replace planned weights with a mean.
-
-Under `aggregation.metrics`, report v1 defaults separately from optional
-v2 sensitivity runs; these are independent settings, not a global preset:
-
-| Metric | v1 default | Sensitivity setting |
-|---|---|---|
-| conditional_adjacent | `feature_mode: mean`, average DINO features at unique indices 0, n//4, n//2, 3n//4, n-1 | `medoid`: cosine medoid over unique rounded p(n−1), p=0.1,0.3,0.5,0.7,0.9 |
-| conditional_longrange | `empty_group_policy: fallback_all`, compare first segment to remaining segments on empty groups; log count | `omit`: exclude empty groups |
-| boundary_smoothness | `boundary_mode: fixed`, 10-second preprocessing slices | `switch`: use manifest cuts on source frames for BS only; run separately for each curve |
-
-VTSS test sampling uses `vtss.seed: 0`. For N frames let q=N//4. Clip i
-(0–3) uses (iq + offset[i] + 2j) mod N for j=0–31. Offset is zero for
-q≤64; otherwise draw four integers in [0,q−64) from NumPy default_rng(seed).
-A separate seeded torch generator samples spatial crops. The VTSS artifact
-records [clip, grid row, grid column, top, left] for each crop with metric
-caching enabled. This fixes randomness, not historical unseeded coordinates.
-
-See [NOTICE](NOTICE) for component terms, especially **AMT: CC BY-NC 4.0**.
 
 ## 🌟 Citation
 Please leave us a star 🌟 and cite our paper if you find our work helpful.
