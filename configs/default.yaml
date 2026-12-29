@@ -80,11 +80,13 @@ aggregation:
       score_mapping: exp
       tau: 3.0
     vtss:
+      seed: 0
       strategy: llm_prompt_weighted_mean
       score_mapping: anchored_linear
       raw_low: 0.02
       raw_high: 0.075
     boundary_smoothness:
+      boundary_mode: fixed
       strategy: llm_prompt_transition_weighted_mean
       cache_version: single_level_relative_match_v1
       fallback_strategy: mean
@@ -92,6 +94,7 @@ aggregation:
       flow_tolerance_abs: 0.02
       flow_tolerance_rel: 0.5
     conditional_adjacent:
+      feature_mode: mean
       strategy: llm_prompt_transition_weighted_mean
       fallback_strategy: mean
       similarity_mapping: affine_power
@@ -99,6 +102,7 @@ aggregation:
       similarity_power: 2.0
       cache_version: v3_affine_power_raw
     conditional_longrange:
+      empty_group_policy: fallback_all
       entity_strategy: llm_prompt_target_weighted_mean
       sample_strategy: llm_prompt_coverage_weighted_mean
       fallback_entity_strategy: reverse_weighted
@@ -111,6 +115,7 @@ aggregation:
       sample_weight_transform: identity
       cache_version: v4_affine_power_weightshrink_raw
     entity_grounding:
+      legacy_fraction: false
       strategy: llm_prompt_weighted_mean
       cache_version: v5_eg_entity_main
       llm_service_name: planner

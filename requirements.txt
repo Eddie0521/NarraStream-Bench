@@ -1,7 +1,4 @@
 # Install a PyTorch build that matches your CUDA/runtime before installing this file.
-# torch==2.1.2
-# torchvision==0.16.2
-# torchaudio==2.1.2
 numpy==1.26.4
 opencv-python==4.11.0.86
 Pillow==12.1.1

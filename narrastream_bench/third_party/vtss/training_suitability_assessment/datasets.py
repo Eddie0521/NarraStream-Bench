@@ -109,6 +109,8 @@ def get_spatial_fragments(
     random=False,
     random_upsample=False,
     fallback_type="upsample",
+    generator=None,
+    crop_coordinates=None,
     **kwargs,
 ):
     size_h = fragments_h * fsize_h # 224
@@ -155,26 +157,26 @@ def get_spatial_fragments(
         print("This part is deprecated. Please remind that.")
         if res_h > fsize_h:
             rnd_h = torch.randint(
-                res_h - fsize_h, (len(hgrids), len(wgrids), dur_t // aligned)
+                res_h - fsize_h, (len(hgrids), len(wgrids), dur_t // aligned), generator=generator
             )
         else:
             rnd_h = torch.zeros((len(hgrids), len(wgrids), dur_t // aligned)).int()
         if res_w > fsize_w:
             rnd_w = torch.randint(
-                res_w - fsize_w, (len(hgrids), len(wgrids), dur_t // aligned)
+                res_w - fsize_w, (len(hgrids), len(wgrids), dur_t // aligned), generator=generator
             )
         else:
             rnd_w = torch.zeros((len(hgrids), len(wgrids), dur_t // aligned)).int()
     else:
         if hlength > fsize_h:
             rnd_h = torch.randint(
-                hlength - fsize_h, (len(hgrids), len(wgrids), dur_t // aligned)
+                hlength - fsize_h, (len(hgrids), len(wgrids), dur_t // aligned), generator=generator
             )
         else:
             rnd_h = torch.zeros((len(hgrids), len(wgrids), dur_t // aligned)).int()
         if wlength > fsize_w:
             rnd_w = torch.randint(
-                wlength - fsize_w, (len(hgrids), len(wgrids), dur_t // aligned)
+                wlength - fsize_w, (len(hgrids), len(wgrids), dur_t // aligned), generator=generator
             )
         else:
             rnd_w = torch.zeros((len(hgrids), len(wgrids), dur_t // aligned)).int()
@@ -194,6 +196,8 @@ def get_spatial_fragments(
                 else:
                     h_so, h_eo = hs + rnd_h[i][j][t], hs + rnd_h[i][j][t] + fsize_h
                     w_so, w_eo = ws + rnd_w[i][j][t], ws + rnd_w[i][j][t] + fsize_w
+                if crop_coordinates is not None:
+                    crop_coordinates.append([t, i, j, int(h_so), int(w_so)])
                 target_video[:, t_s:t_e, h_s:h_e, w_s:w_e] = video[
                     :, t_s:t_e, h_so:h_eo, w_so:w_eo
                 ]
@@ -484,6 +488,7 @@ class FragmentSampleFrames:
         self.frame_interval = frame_interval
         self.num_clips = num_clips
         self.drop_rate = drop_rate
+        self.test_seed = 0
 
     def get_frame_indices(self, num_frames, train=False):
 
@@ -494,9 +499,11 @@ class FragmentSampleFrames:
         tlength = num_frames // self.fragments_t
 
         if tlength > self.fsize_t * self.frame_interval:
-            rnd_t = np.random.randint(
-                0, tlength - self.fsize_t * self.frame_interval, size=len(tgrids)
-            )
+            high = tlength - self.fsize_t * self.frame_interval
+            if train:
+                rnd_t = np.random.randint(0, high, size=len(tgrids))
+            else:
+                rnd_t = np.random.default_rng(self.test_seed).integers(0, high, size=len(tgrids))
         else:
             rnd_t = np.zeros(len(tgrids), dtype=np.int32)
         
@@ -518,7 +525,7 @@ class FragmentSampleFrames:
         frame_inds = []
 
         for i in range(self.num_clips):
-            frame_inds += [self.get_frame_indices(total_frames)]
+            frame_inds.append(self.get_frame_indices(total_frames, train=train))
             
         frame_inds = np.concatenate(frame_inds)
         frame_inds = np.mod(frame_inds + start_index, total_frames)
@@ -636,9 +643,18 @@ class FusionDataset(torch.utils.data.Dataset):
     def prepare_video(self, video_path):
         # 用 self.sample_types, self.samplers 和 get_spatial_and_temporal_samples 处理单个视频
         # 这里只需要像 __getitem__ 那样，只不过 filename=video_path，label=-1
+        sample_types = copy.deepcopy(self.sample_types)
+        self.crop_coordinates = []
+        if self.phase == "test":
+            seed = getattr(self, "test_seed", 0)
+            for name, options in sample_types.items():
+                self.samplers[name].test_seed = seed
+                if name.startswith("fragments"):
+                    options["generator"] = torch.Generator().manual_seed(seed)
+                    options["crop_coordinates"] = self.crop_coordinates
         data, frame_inds = get_spatial_and_temporal_samples(
             video_path,
-            self.sample_types,
+            sample_types,
             self.samplers,
             self.phase == "train",
             self.augment and (self.phase == "train"),

@@ -83,6 +83,11 @@ class MetricResultCache:
         metric_dir_name = metric_name
         if cache_version:
             metric_dir_name = f"{metric_name}__{_safe_token(cache_version)}"
+        identity = (config or {}).get("_signature")
+        if identity:
+            metric_dir_name = f"{metric_dir_name}__{identity}"
+        else:
+            self.root_dir = None
         self.metric_dir = (
             self.root_dir / metric_dir_name if self.root_dir is not None else None
         )

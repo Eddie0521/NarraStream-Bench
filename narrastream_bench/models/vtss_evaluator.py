@@ -21,7 +21,7 @@ def _default_config_path() -> Path:
 
 class VTSSEvaluator:
     def __init__(self, device="cuda", config=None, path_config=None):
-        del config  # VTSS 主要通过 path_config 读取模型路径
+        settings = (config or {}).get("aggregation", {}).get("metrics", {}).get("vtss", {})
         vtss_paths = (path_config or {}).get("vtss", {})
 
         self.config_path = resolve_repo_path(vtss_paths.get("config_path")) or _default_config_path()
@@ -32,9 +32,11 @@ class VTSSEvaluator:
             config_path=str(self.config_path),
             checkpoint_path=str(self.checkpoint_path) if self.checkpoint_path else None,
         )
+        self.calculator.val_dataset.test_seed = settings.get("seed", 0)
 
     def score_video(self, video_path: str) -> float | None:
         score = self.calculator.process_video(video_path)
+        self.crop_coordinates = self.calculator.val_dataset.crop_coordinates
         if score is None:
             return None
         return float(score)

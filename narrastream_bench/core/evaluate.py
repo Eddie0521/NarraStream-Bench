@@ -58,7 +58,10 @@ def main():
     parser.add_argument('--config', default=None, help='配置文件路径')
     parser.add_argument('--path_config', default=None, help='模型路径配置')
     parser.add_argument('--metrics', nargs='+', default=None, help='指标列表，默认全部')
-    parser.add_argument('--vlm_model', default=None, help='覆盖配置中的 VLM 模型')
+    parser.add_argument('--vlm-model', '--vlm_model')
+    parser.add_argument('--mllm-model')
+    parser.add_argument('--planner-model')
+    parser.add_argument('--allow-partial', action='store_true')
     parser.add_argument('--api-workers', type=int, default=4, help='API 指标并发 worker 数，默认 4')
     parser.add_argument(
         '--device',
@@ -90,6 +93,9 @@ def main():
         args.eval_data,
         metric_list=metrics,
         vlm_model=args.vlm_model,
+        mllm_model=args.mllm_model,
+        planner_model=args.planner_model,
+        allow_partial=args.allow_partial,
         api_workers=args.api_workers,
         resume=args.resume,
         snapshot_path=args.snapshot,

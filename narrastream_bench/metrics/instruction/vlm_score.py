@@ -154,16 +154,8 @@ def compute_vlm_score(eval_data, device, config=None, path_config=None, **kwargs
                 sample_id, sample_state = future.result()
             except Exception as exc:
                 print(f"VLM Score failed for sample {sample_id}: {exc}")
-                sample_state = {
-                    "score": fallback_score,
-                    "parse_mode": "request_failed",
-                    "frames_per_segment": (
-                        (config or {}).get("evaluation", {}).get("vlm_frames_per_segment", 5)
-                    ),
-                    "num_segments": len(sample.get("prompts", [])),
-                    "error": str(exc),
-                    "retry_exhausted": True,
-                }
+                results[sample_id] = {"status": "failed", "reason": type(exc).__name__}
+                continue
             results[sample_id] = sample_state["score"]
             cache_extra = {k: v for k, v in sample_state.items() if k != "score"}
             metric_cache.save_sample_score(sample_id, sample_state["score"], **cache_extra)

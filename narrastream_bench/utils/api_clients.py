@@ -81,7 +81,7 @@ def resolve_service_config(config=None, service_name="mllm", model_override=None
 
 
 def build_openai_compatible_client(service_config: ServiceConfig):
-    kwargs = {}
+    kwargs = {"max_retries": 0}
     if service_config.api_key:
         kwargs["api_key"] = service_config.api_key
     if service_config.base_url:

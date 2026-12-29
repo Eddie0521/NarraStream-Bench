@@ -196,10 +196,10 @@ def _normalize_payload(
                 max_attributes_per_entity,
             )
         else:
-            continue
+            return None
 
         if not name:
-            continue
+            return None
 
         key = name.casefold()
         if key in entity_index:
@@ -269,7 +269,7 @@ def extract_prompt_entity_grounding(prompt, config=None, request_label=None):
 
     cache_key = _cache_key(
         prompt,
-        service_config.model,
+        [service_config.model, service_config.base_url, (config or {}).get("_signature")],
         metric_cfg["max_entities"],
         metric_cfg["max_attributes_per_entity"],
     )

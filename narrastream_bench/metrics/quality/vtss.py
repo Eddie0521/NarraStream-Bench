@@ -101,6 +101,7 @@ def _save_vtss_artifact(
                 "sample_id": sample["sample_id"],
                 "vtss": sample_state.get("score"),
                 "vtss_raw": sample_state.get("vtss_raw"),
+                "crop_coordinates": sample_state.get("crop_coordinates"),
                 "segment_raw_scores": list(sample_state.get("segment_raw_scores", [])),
             }
         )
@@ -161,6 +162,7 @@ def compute_vtss(eval_data, device, config=None, path_config=None, **kwargs):
     for sample in tqdm(pending_samples, desc="VTSS"):
         sample_id = sample["sample_id"]
         segment_raw_scores = []
+        crops = []
         failed_segments = []
         for idx, segment_path in enumerate(sample["segment_paths"]):
             cached_item_state = metric_cache.load_item_state("segments", sample_id, idx)
@@ -180,6 +182,7 @@ def compute_vtss(eval_data, device, config=None, path_config=None, **kwargs):
 
             if cached_raw_score is None:
                 segment_score = evaluator.score_video(segment_path)
+                coordinates = evaluator.crop_coordinates
                 if segment_score is None:
                     failed_segments.append(
                         {
@@ -190,12 +193,16 @@ def compute_vtss(eval_data, device, config=None, path_config=None, **kwargs):
                     )
                     break
                 cached_raw_score = float(segment_score)
+            else:
+                coordinates = cached_item_state["crop_coordinates"]
+            crops.append(coordinates)
 
             metric_cache.save_item_score(
                 "segments",
                 sample_id,
                 idx,
                 cached_raw_score,
+                crop_coordinates=coordinates,
                 raw_score=cached_raw_score,
                 score_version=RAW_SCORE_VERSION,
             )
@@ -239,6 +246,7 @@ def compute_vtss(eval_data, device, config=None, path_config=None, **kwargs):
             sample_score,
             vtss_raw=sample_raw_score,
             segment_raw_scores=segment_raw_scores,
+            crop_coordinates=crops,
             score_mapping=score_mapping,
             raw_low=raw_low,
             raw_high=raw_high,

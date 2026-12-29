@@ -102,6 +102,7 @@ def _cached_json_completion(
     cache_dir: Path,
     cache_payload,
     prompt: str,
+    validate,
     config=None,
     request_label=None,
 ):
@@ -110,6 +111,9 @@ def _cached_json_completion(
         json.dumps(
             {
                 "namespace": cache_namespace,
+                "endpoint": service_config.base_url,
+                "template": prompt,
+                "signature": (config or {}).get("_signature"),
                 "service_model": service_config.model,
                 "payload": cache_payload,
             },
@@ -147,7 +151,9 @@ def _cached_json_completion(
             temperature=service_config.temperature,
             response_format={"type": "json_object"},
         )
-        return _extract_json(_response_text(response))
+        parsed = _extract_json(_response_text(response))
+        validate(parsed)
+        return parsed
 
     parsed = run_with_retry(
         _request_and_parse,
@@ -187,13 +193,26 @@ def batch_judge_scene_changes(prompts, config=None):
         ),
         cache_payload={"prompts": prompts},
         prompt=prompt,
+        validate=lambda obj: _keep_flags(obj, len(prompts)),
         config=config,
         request_label=f"scene_change segments={len(prompts)}",
     )
+    return _keep_flags(payload, len(prompts))
+
+
+def _keep_flags(payload, count):
     keep = payload.get("keep")
-    if not isinstance(keep, list) or len(keep) != len(prompts) - 1:
+    if not isinstance(keep, list) or len(keep) != count - 1:
         raise ValueError(f"Invalid keep payload: {payload}")
-    return [bool(item) for item in keep]
+    return [strict_boolean(item) for item in keep]
+
+
+def strict_boolean(item):
+    if isinstance(item, bool):
+        return item
+    if isinstance(item, str) and item.strip().lower() in ("true", "false"):
+        return item.strip().lower() == "true"
+    raise ValueError(f"Invalid scene-change flag: {item!r}")
 
 
 def mllm_judge_scene_change(prompt_i, prompt_i1, config=None):
@@ -226,28 +245,26 @@ def extract_entity_groups_cached(prompts, config=None):
         ),
         cache_payload={"prompts": prompts},
         prompt=prompt,
+        validate=lambda obj: _entity_groups(obj, len(prompts)),
         config=config,
         request_label=f"entity_groups segments={len(prompts)}",
     )
+    return _entity_groups(payload, len(prompts))
+
+
+def _entity_groups(payload, count):
     if not isinstance(payload, dict):
-        return {"main_subject": list(range(len(prompts)))}
+        raise ValueError("Expected entity groups object")
 
     normalized = {}
     for key, indices in payload.items():
         if not isinstance(indices, list):
-            continue
-        cleaned = []
-        for index in indices:
-            try:
-                int_index = int(index)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= int_index < len(prompts):
-                cleaned.append(int_index)
-        if cleaned:
-            normalized[str(key)] = cleaned
-
-    return normalized or {"main_subject": list(range(len(prompts)))}
+            raise ValueError("Expected occurrence list")
+        if any(type(i) is not int or not 0 <= i < count for i in indices):
+            raise ValueError("Invalid occurrence index")
+        if indices:
+            normalized[str(key)] = sorted(set(indices))
+    return normalized
 
 
 def mllm_extract_entity_groups(prompts, config=None):

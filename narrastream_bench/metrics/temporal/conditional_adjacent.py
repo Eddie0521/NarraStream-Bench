@@ -43,6 +43,9 @@ def compute_conditional_adjacent(eval_data, device, config=None, path_config=Non
     metric_cfg = get_metric_aggregation_config("conditional_adjacent", config)
     strategy = metric_cfg.get("strategy", "mean")
     fallback_strategy = metric_cfg.get("fallback_strategy", "mean")
+    feature_mode = metric_cfg.get("feature_mode", "mean")
+    if feature_mode not in ("mean", "medoid"):
+        raise ValueError("Unknown CAC feature_mode")
 
     results, pending_samples = split_cached_samples(eval_data, metric_cache)
     if results:
@@ -65,7 +68,11 @@ def compute_conditional_adjacent(eval_data, device, config=None, path_config=Non
         scores = []
         selected_transition_indices = []
         transition_records = []
-        keep_flags = batch_judge_scene_changes(prompts, config=config)
+        try:
+            keep_flags = batch_judge_scene_changes(prompts, config=config)
+        except Exception as exc:
+            results[sample_id] = {"status": "failed", "reason": type(exc).__name__}
+            continue
         for i, should_keep in enumerate(keep_flags):
             record = {
                 "transition_index": i,
@@ -79,8 +86,8 @@ def compute_conditional_adjacent(eval_data, device, config=None, path_config=Non
                 ),
             }
             if should_keep:
-                feat_i = dino.encode_segment(segments[i])
-                feat_i1 = dino.encode_segment(segments[i + 1])
+                feat_i = dino.encode_segment(segments[i], mode=feature_mode)
+                feat_i1 = dino.encode_segment(segments[i + 1], mode=feature_mode)
                 raw_similarity = F.cosine_similarity(feat_i, feat_i1, dim=-1).item()
                 sim = remap_similarity_score(
                     raw_similarity,
@@ -94,6 +101,7 @@ def compute_conditional_adjacent(eval_data, device, config=None, path_config=Non
             transition_records.append(record)
 
         raw_metric_data = {
+            "feature_mode": feature_mode,
             "transition_records": transition_records,
             "selected_transition_indices": list(selected_transition_indices),
             "prompt_segment_weights": prompt_segment_weights,

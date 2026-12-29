@@ -1,17 +1,18 @@
 """NarraStream-Bench core evaluator."""
 import importlib
 import json
+import math
 import numbers
 import os
 import traceback
-import time
 import yaml
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from tqdm import tqdm
+from narrastream_bench.utils.integrity import protocol, public_config, signature, validate_samples
 
 
 def _utc_now_iso() -> str:
@@ -77,7 +78,7 @@ class NarraStreamBench:
 
     @staticmethod
     def _is_valid_score(score):
-        return isinstance(score, numbers.Real) and not isinstance(score, bool)
+        return isinstance(score, numbers.Real) and not isinstance(score, bool) and math.isfinite(score)
 
     def _validate_metrics(self, metrics):
         unknown = [metric for metric in metrics if metric not in self.metric_folder_map]
@@ -112,102 +113,53 @@ class NarraStreamBench:
         save_step_snapshots=True,
         **kwargs,
     ):
-        """评估所有 samples"""
-        if resume or snapshot_path:
+        original = self.config
+        self.config = deepcopy(original)
+        try:
             return self._evaluate_with_snapshots(
-                eval_data_path,
-                metric_list=metric_list,
-                resume=resume,
-                snapshot_path=snapshot_path,
-                save_step_snapshots=save_step_snapshots,
-                **kwargs,
+                eval_data_path, metric_list=metric_list, resume=resume,
+                snapshot_path=snapshot_path, save_step_snapshots=save_step_snapshots, **kwargs,
             )
+        finally:
+            self.config = original
 
-        with open(eval_data_path, 'r') as f:
-            eval_data = json.load(f)
-
-        if metric_list is None:
-            metric_list = list(self.metric_folder_map.keys())
-        self._validate_metrics(metric_list)
-
-        total_samples = len(eval_data)
-        total_metrics = len(metric_list)
-        print(
-            "Evaluation plan: "
-            f"samples={total_samples}, metrics={total_metrics}, output={self.output_path}",
-            flush=True,
-        )
-
-        per_sample_results = {s['sample_id']: {} for s in eval_data}
-        aggregated_results = {}
-        metric_coverage = {}
-
-        metric_progress = tqdm(metric_list, desc='Metrics', unit='metric')
-        for metric in metric_progress:
-            metric_progress.set_postfix_str(metric)
-            started_at = time.monotonic()
-            module, module_path = self._resolve_metric_module(metric)
-            tqdm.write(f"[metric] start: {metric} ({module_path})")
-            compute_func = getattr(module, f"compute_{metric}")
-            metric_scores = compute_func(
-                eval_data=eval_data,
-                device=self.device,
-                config=self.config,
-                path_config=self.path_config,
-                run_output_path=self.output_path,
-                **kwargs,
-            )
-
-            valid_scores = []
-            if metric_scores:
-                for sid, score in metric_scores.items():
-                    per_sample_results[sid][metric] = score
-                    if self._is_valid_score(score):
-                        valid_scores.append(float(score))
-                aggregated_results[metric] = (
-                    sum(valid_scores) / len(valid_scores)
-                    if valid_scores
-                    else None
-                )
-                metric_coverage[metric] = {
-                    'valid_count': len(valid_scores),
-                    'total_count': len(metric_scores),
-                }
+    def _record_scores(self, state, metric, scores):
+        scores = scores or {}
+        ids = state["sample_order"]
+        if set(scores) - set(ids):
+            raise ValueError("Unexpected sample IDs")
+        valid = []
+        omitted = failed = failed_segments = 0
+        for sid in ids:
+            value = scores.get(sid)
+            row = state["per_sample_results"][sid]
+            if self._is_valid_score(value):
+                valid.append(float(value))
+                row[metric] = float(value)
+            elif sid in scores and value is None and metric in (
+                "conditional_adjacent", "conditional_longrange"
+            ):
+                omitted += 1
+                row[metric] = None
             else:
-                aggregated_results[metric] = None
-                metric_coverage[metric] = {
-                    'valid_count': 0,
-                    'total_count': 0,
-                }
-
-            elapsed = time.monotonic() - started_at
-            aggregated_score = aggregated_results[metric]
-            aggregated_text = (
-                f"{aggregated_score:.4f}"
-                if self._is_valid_score(aggregated_score)
-                else 'n/a'
+                if isinstance(value, numbers.Real):
+                    raise ValueError(f"Invalid {metric} score at {sid}: {value}")
+                failed += 1
+                info = value if isinstance(value, dict) else {}
+                failed_segments += info.get("failed_segments", 0)
+                row[metric] = {"status": "failed", **info}
+        total = len(ids)
+        state["metric_coverage"][metric] = {
+            "total_count": total, "valid_count": len(valid), "omitted_count": omitted,
+            "failed_count": failed, "failure_rate": failed / total,
+        }
+        if metric == "entity_grounding":
+            state["metric_coverage"][metric].update(
+                failed_segments=failed_segments,
+                segment_failure_rate=failed_segments / state["segment_count"],
             )
-            coverage = metric_coverage[metric]
-            tqdm.write(
-                f"[metric] done: {metric}, avg={aggregated_text}, "
-                f"valid={coverage['valid_count']}/{coverage['total_count']}, "
-                f"elapsed={elapsed:.1f}s"
-            )
-
-        final_aggregated = self._calculate_dimension_scores(aggregated_results)
-        final_aggregated["metric_coverage"] = metric_coverage
-
-        print(
-            "Evaluation finished: "
-            f"quality={final_aggregated.get('quality_score')}, "
-            f"temporal={final_aggregated.get('temporal_score')}, "
-            f"instruction={final_aggregated.get('instruction_score')}, "
-            f"total={final_aggregated.get('total_score')}",
-            flush=True,
-        )
-
-        self._save_results(final_aggregated, per_sample_results)
-        return final_aggregated
+        state["aggregated_results"][metric] = sum(valid) / len(valid) if valid else None
+        return valid, total
 
     def _evaluate_with_snapshots(
         self,
@@ -221,6 +173,13 @@ class NarraStreamBench:
     ):
         with open(eval_data_path, "r", encoding="utf-8") as f:
             eval_data = json.load(f)
+        self.partial = kwargs.pop("allow_partial", False)
+        files = validate_samples(eval_data, self.partial)
+        self.channels = protocol(self.config, kwargs)
+        self.config["_signature"] = signature(
+            self.config, self.path_config, eval_data, files, self.partial
+        )
+        print(f"Judge channels: {self.channels}; samples={len(eval_data)}, diagnostic={self.partial}")
 
         metrics = (
             list(self.metric_folder_map.keys())
@@ -228,6 +187,8 @@ class NarraStreamBench:
             else list(metric_list)
         )
         self._validate_metrics(metrics)
+        if len(set(metrics)) != len(metrics):
+            raise ValueError("Duplicate metrics")
 
         latest_path = snapshot_path or os.path.join(self.output_path, "results_latest.json")
         step_dir = os.path.join(self.output_path, "steps")
@@ -299,28 +260,8 @@ class NarraStreamBench:
                 )
                 print(f"[{index}/{len(metrics)}] Loaded module: {module_path}")
 
-                valid_scores = []
-                if metric_scores:
-                    for sid, score in metric_scores.items():
-                        state["per_sample_results"].setdefault(sid, {})
-                        state["per_sample_results"][sid][metric] = score
-                        if self._is_valid_score(score):
-                            valid_scores.append(float(score))
-                    aggregated_value = (
-                        sum(valid_scores) / len(valid_scores)
-                        if valid_scores
-                        else None
-                    )
-                    total_count = len(metric_scores)
-                else:
-                    aggregated_value = None
-                    total_count = 0
-
-                state["aggregated_results"][metric] = aggregated_value
-                state["metric_coverage"][metric] = {
-                    "valid_count": len(valid_scores),
-                    "total_count": total_count,
-                }
+                valid_scores, total_count = self._record_scores(state, metric, metric_scores)
+                aggregated_value = state["aggregated_results"][metric]
                 state["completed_metrics"].append(metric)
 
                 finished_at = _utc_now_iso()
@@ -398,6 +339,7 @@ class NarraStreamBench:
             "run_started_at": _utc_now_iso(),
             "eval_data_path": os.path.abspath(eval_data_path),
             "sample_order": [sample["sample_id"] for sample in eval_data],
+            "segment_count": sum(len(sample["segment_paths"]) for sample in eval_data),
             "completed_metrics": [],
             "aggregated_results": {},
             "metric_coverage": {},
@@ -414,17 +356,20 @@ class NarraStreamBench:
         except (OSError, json.JSONDecodeError):
             return fallback_state
 
+        if payload.get("signature") != self.config["_signature"]:
+            print("Input or protocol changed; ignoring snapshot")
+            return fallback_state
         progress = payload.get("progress", {})
         completed_metrics = [
             metric
             for metric in progress.get("completed_metrics", [])
-            if metric in metrics
+            if metric in metrics and not payload["aggregated"]["metric_coverage"][metric]["failed_count"]
         ]
         per_sample_results = {
             sample["sample_id"]: {
                 key: value
                 for key, value in sample.items()
-                if key != "sample_id"
+                if key in completed_metrics
             }
             for sample in payload.get("per_sample", [])
         }
@@ -437,12 +382,13 @@ class NarraStreamBench:
             for metric in completed_metrics
             if metric in aggregated
         }
-        metric_coverage = dict(aggregated.get("metric_coverage", {}))
+        metric_coverage = {m: aggregated["metric_coverage"][m] for m in completed_metrics}
 
         return {
             "run_started_at": progress.get("run_started_at", fallback_state["run_started_at"]),
             "eval_data_path": progress.get("eval_data_path", fallback_state["eval_data_path"]),
             "sample_order": fallback_state["sample_order"],
+            "segment_count": fallback_state["segment_count"],
             "completed_metrics": completed_metrics,
             "aggregated_results": aggregated_results,
             "metric_coverage": metric_coverage,
@@ -455,6 +401,11 @@ class NarraStreamBench:
     def _build_snapshot_payload(self, *, state, status, current_metric, metrics):
         aggregated = self._calculate_dimension_scores(dict(state["aggregated_results"]))
         aggregated["metric_coverage"] = dict(state["metric_coverage"])
+        if self.partial or status != "completed" or any(
+            c["failed_count"] for c in state["metric_coverage"].values()
+        ):
+            aggregated["total_score"] = None
+        aggregated["diagnostic"] = self.partial or aggregated["total_score"] is None
 
         per_sample = []
         for sample_id in state["sample_order"]:
@@ -468,7 +419,9 @@ class NarraStreamBench:
         return {
             "aggregated": aggregated,
             "per_sample": per_sample,
-            "config": self.config,
+            "config": public_config(self.config),
+            "signature": self.config["_signature"],
+            "judge_channels": self.channels,
             "progress": {
                 "status": status,
                 "run_started_at": state["run_started_at"],
@@ -530,7 +483,8 @@ class NarraStreamBench:
             for score, weight in dimension_pairs
             if self._is_valid_score(score) and weight > 0
         ]
-        if valid_dimensions:
+        required = quality_metrics + temporal_metrics + instruction_metrics
+        if len(valid_dimensions) == 3 and all(self._is_valid_score(aggregated.get(m)) for m in required):
             weighted_sum = sum(score * weight for score, weight in valid_dimensions)
             total_weight = sum(weight for _, weight in valid_dimensions)
             aggregated['total_score'] = weighted_sum / total_weight
@@ -539,28 +493,11 @@ class NarraStreamBench:
 
         return aggregated
 
-    def _save_results(self, aggregated, per_sample):
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        per_sample_list = []
-        for sid, metrics in per_sample.items():
-            item = metrics.copy()
-            item['sample_id'] = sid
-            per_sample_list.append(item)
-
-        output = {
-            'aggregated': aggregated,
-            'per_sample': per_sample_list,
-            'config': self.config
-        }
-        path = os.path.join(self.output_path, f'results_{timestamp}.json')
-        self._write_json(path, output)
-        print(f"Results saved to {path}")
-
     def _write_json(self, path: str, payload: dict[str, Any]) -> None:
         directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
         tmp_path = f"{path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
+            json.dump(payload, f, indent=2, ensure_ascii=False, allow_nan=False)
         os.replace(tmp_path, path)

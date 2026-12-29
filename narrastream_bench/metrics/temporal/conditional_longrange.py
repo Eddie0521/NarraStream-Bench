@@ -30,6 +30,15 @@ def _ensure_metric_cache_version(config, metric_name, default_cache_version):
     return config_copy
 
 
+def apply_empty_group_policy(groups, count, policy):
+    if policy not in ("fallback_all", "omit"):
+        raise ValueError("Invalid empty_group_policy")
+    if not groups and policy == "fallback_all":
+        return {"main_subject": list(range(count))}
+    return groups
+
+
+
 def compute_conditional_longrange(eval_data, device, config=None, path_config=None, **kwargs):
     cache_config = _ensure_metric_cache_version(
         config,
@@ -47,7 +56,12 @@ def compute_conditional_longrange(eval_data, device, config=None, path_config=No
         print(
             f"Conditional Longrange local cache hit: {len(results)}/{len(eval_data)} samples"
         )
+    fallback_count = sum(
+        bool((metric_cache.load_sample_state(sid) or {}).get("empty_group_fallback"))
+        for sid in results
+    )
     if not pending_samples:
+        print(f"CLC empty-group fallbacks: {fallback_count}/{len(eval_data)}")
         return results
 
     print("Loading DINO model for Longrange...")
@@ -68,7 +82,15 @@ def compute_conditional_longrange(eval_data, device, config=None, path_config=No
         prompts = sample["prompts"]
         segments = load_segments(sample["segment_paths"], path_config=path_config)
 
-        entity_groups = extract_entity_groups_cached(prompts, config=config)
+        try:
+            entity_groups = extract_entity_groups_cached(prompts, config=config)
+        except Exception as exc:
+            results[sample_id] = {"status": "failed", "reason": type(exc).__name__}
+            continue
+        policy = agg_cfg.get("empty_group_policy", "fallback_all")
+        fallback = not entity_groups and policy == "fallback_all"
+        fallback_count += int(fallback)
+        entity_groups = apply_empty_group_policy(entity_groups, len(prompts), policy)
         prompt_segment_weights = get_sample_segment_weights(sample=sample, config=config)
 
         all_scores = []
@@ -171,6 +193,7 @@ def compute_conditional_longrange(eval_data, device, config=None, path_config=No
             sample_id,
             {
                 "score": sample_score,
+                "empty_group_fallback": fallback,
                 "raw_metric_data": {
                     "entity_groups": {
                         entity: [int(idx) for idx in indices]
@@ -191,4 +214,5 @@ def compute_conditional_longrange(eval_data, device, config=None, path_config=No
                 },
             },
         )
+    print(f"CLC empty-group fallbacks: {fallback_count}/{len(eval_data)}")
     return results

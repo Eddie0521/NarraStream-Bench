@@ -17,7 +17,8 @@ SEGMENT_DURATION="10"
 OUTPUT_ROOT="$ROOT_DIR/runs"
 CONFIG_PATH="$REPO_DIR/configs/default.yaml"
 PATH_CONFIG="$REPO_DIR/configs/paths.yaml"
-VLM_MODEL=""
+JUDGE_ARGS=(--config "$CONFIG_PATH")
+MANIFEST=""
 API_WORKERS="4"
 DEVICE="auto"
 RESUME=0
@@ -49,7 +50,11 @@ Options:
   --api-workers N       API metric workers. Default: 4
   --device DEVICE       Torch device: auto, cpu, cuda, or cuda:N. Default: auto
   --resume              Resume from output/results_latest.json
-  --vlm-model MODEL      Override VLM model name
+  --vlm-model MODEL      Override visual judge
+  --mllm-model MODEL     Override CAC/CLC judge
+  --planner-model MODEL  Override prompt planner
+  --manifest FILE        Explicit video mapping
+  --allow-partial        Diagnostic only; never publish total_score
   --metrics M1 [M2 ...]  Metrics to run. Default: all
   -h, --help             Show this help
 USAGE_EOF
@@ -230,9 +235,18 @@ while (($#)); do
       RESUME=1
       shift
       ;;
-    --vlm-model)
-      [ $# -ge 2 ] || die "--vlm-model requires a value"
-      VLM_MODEL="$2"
+    --allow-partial)
+      JUDGE_ARGS+=("$1")
+      shift
+      ;;
+    --manifest)
+      [ $# -ge 2 ] || die "--manifest requires a value"
+      MANIFEST="$(resolve_path "$2")"
+      shift 2
+      ;;
+    --vlm-model|--mllm-model|--planner-model)
+      [ $# -ge 2 ] || die "$1 requires a value"
+      JUDGE_ARGS+=("$1" "$2")
       shift 2
       ;;
     --metrics)
@@ -256,7 +270,7 @@ done
 
 [ -n "$RUN_NAME" ] || die "--run-name is required"
 
-if [ -n "$EVAL_DATA" ] && { [ -n "$VIDEO_DIR" ] || [ -n "$PROMPTS" ]; }; then
+if [ -n "$EVAL_DATA" ] && { [ -n "$VIDEO_DIR" ] || [ -n "$PROMPTS" ] || [ -n "$MANIFEST" ]; }; then
   die "use either --eval-data or (--video-dir and --prompts)"
 fi
 
@@ -291,9 +305,8 @@ PATH_CONFIG="$(resolve_path "$PATH_CONFIG")"
 RUN_DIR="$OUTPUT_ROOT/$RUN_NAME"
 PROCESSED_DIR="$RUN_DIR/processed"
 RESULTS_DIR="$RUN_DIR/results"
-PREPROCESS_SIGNATURE_FILE="$PROCESSED_DIR/.preprocess_signature"
 PREPROCESS_EVAL_DATA="$PROCESSED_DIR/eval_data.json"
-CURRENT_PREPROCESS_SIGNATURE="$(printf 'video_dir=%s\nprompts=%s\nsegment_duration=%s\n' "$VIDEO_DIR" "$PROMPTS" "$SEGMENT_DURATION")"
+JUDGE_ARGS[1]="$CONFIG_PATH"
 
 [ -f "$CONFIG_PATH" ] || die "config file not found: $CONFIG_PATH"
 [ -f "$PATH_CONFIG" ] || die "path config file not found: $PATH_CONFIG"
@@ -341,32 +354,16 @@ fi
 if [ -z "$EVAL_DATA" ]; then
   log_stage "Preprocess"
   mkdir -p "$PROCESSED_DIR"
-  if [ -f "$PREPROCESS_EVAL_DATA" ]; then
-    if [ -f "$PREPROCESS_SIGNATURE_FILE" ]; then
-      STORED_PREPROCESS_SIGNATURE="$(cat "$PREPROCESS_SIGNATURE_FILE")"
-      if [ "$STORED_PREPROCESS_SIGNATURE" != "$CURRENT_PREPROCESS_SIGNATURE" ]; then
-        die "existing processed data in $PROCESSED_DIR was created from different inputs; remove it or use a new --run-name"
-      fi
-    else
-      echo "Warning: found existing $PREPROCESS_EVAL_DATA without signature; reusing it for resume." >&2
-    fi
-    echo "Preprocess mode: resume"
-    echo "Preprocess data: $PREPROCESS_EVAL_DATA"
-    EVAL_DATA="$PREPROCESS_EVAL_DATA"
-  else
-    echo "Preprocess mode: fresh"
-    PREPROCESS_CMD=(
-      "$PYTHON_BIN" -m narrastream_bench.core.preprocess
-      --video_dir "$VIDEO_DIR"
-      --prompts "$PROMPTS"
-      --output "$PROCESSED_DIR"
-      --segment_duration "$SEGMENT_DURATION"
-    )
-    print_cmd "${PREPROCESS_CMD[@]}"
-    "${PREPROCESS_CMD[@]}"
-    printf '%s' "$CURRENT_PREPROCESS_SIGNATURE" > "$PREPROCESS_SIGNATURE_FILE"
-    EVAL_DATA="$PREPROCESS_EVAL_DATA"
-  fi
+  PREPROCESS_CMD=(
+    "$PYTHON_BIN" -m narrastream_bench.core.preprocess
+    --video_dir "$VIDEO_DIR" --prompts "$PROMPTS" --output "$PROCESSED_DIR"
+    --segment_duration "$SEGMENT_DURATION" --path-config "$PATH_CONFIG"
+    "${JUDGE_ARGS[@]}"
+  )
+  if [ -n "$MANIFEST" ]; then PREPROCESS_CMD+=(--manifest "$MANIFEST"); fi
+  print_cmd "${PREPROCESS_CMD[@]}"
+  "${PREPROCESS_CMD[@]}"
+  EVAL_DATA="$PREPROCESS_EVAL_DATA"
 fi
 
 mkdir -p "$RESULTS_DIR"
@@ -380,7 +377,7 @@ EVAL_CMD=(
   "$PYTHON_BIN" -m narrastream_bench.core.evaluate
   --eval_data "$EVAL_DATA"
   --output "$RESULTS_DIR"
-  --config "$CONFIG_PATH"
+  "${JUDGE_ARGS[@]}"
   --path_config "$PATH_CONFIG"
   --api-workers "$API_WORKERS"
   --device "$DEVICE"
@@ -392,10 +389,6 @@ fi
 
 if [ "$RESUME" -eq 1 ]; then
   EVAL_CMD+=(--resume)
-fi
-
-if [ -n "$VLM_MODEL" ]; then
-  EVAL_CMD+=(--vlm_model "$VLM_MODEL")
 fi
 
 print_cmd "${EVAL_CMD[@]}"

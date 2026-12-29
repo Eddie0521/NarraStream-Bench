@@ -71,13 +71,9 @@ def get_sample_segment_weights(sample=None, config=None):
     if not prompts:
         return None
 
-    try:
-        weights = get_prompt_segment_weights(prompts, config=config)
-    except Exception:
-        return None
-
+    weights = get_prompt_segment_weights(prompts, config=config)
     if len(weights) != len(prompts):
-        return None
+        raise ValueError("Planner returned wrong weight count")
     return [float(weight) for weight in weights]
 
 
@@ -222,19 +218,8 @@ def llm_prompt_weighted_mean(metric_name, scores, sample=None, config=None):
             config=config,
         )
 
-    try:
-        weights = get_prompt_segment_weights(prompts, config=config)
-        if len(weights) != len(scores):
-            raise ValueError("weights length does not match scores length")
-        return weighted_mean(scores, weights)
-    except Exception:
-        return apply_aggregation_strategy(
-            scores,
-            fallback_strategy,
-            metric_name=metric_name,
-            sample=sample,
-            config=config,
-        )
+    weights = get_sample_segment_weights(sample=sample, config=config)
+    return weighted_mean(scores, weights)
 
 
 def get_metric_aggregation_config(metric_name, config=None):

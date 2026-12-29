@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 from narrastream_bench.utils.aggregation import get_sample_segment_weights, weighted_mean
 
@@ -66,12 +67,18 @@ def _extract_json(text):
 
 
 def _normalize_percentage_score(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("Expected finite numeric score")
     score = float(value)
     return max(0.0, min(1.0, score / 100.0))
 
 
-def parse_legacy_score(raw_text):
+def parse_legacy_score(raw_text, *, legacy_cache=False):
+    if not legacy_cache:
+        raise ValueError("Only legacy-tagged cache records accept scalar scores")
     score = float(raw_text.strip())
+    if not math.isfinite(score):
+        raise ValueError("Non-finite legacy score")
     if 0.0 <= score <= 1.0:
         return score
     score = (score - 1.0) / 4.0
@@ -80,6 +87,8 @@ def parse_legacy_score(raw_text):
 
 def parse_structured_scores(raw_text, expected_segments):
     payload = _extract_json(raw_text)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected structured judge object")
 
     segment_scores = payload.get("segment_scores")
     overall_score = payload.get("overall_score")
@@ -211,46 +220,34 @@ def parse_vlm_response_with_details(
     overall_weight,
     fallback_score,
 ):
-    try:
-        segment_scores, overall_score = parse_structured_scores(
-            raw_response,
-            expected_segments=expected_segments,
-        )
-        score, segment_component, prompt_weights, segment_weighting_mode = (
-            compute_weighted_vlm_score(
-                segment_scores,
-                overall_score,
-                sample=sample,
-                config=config,
-                segment_weight=segment_weight,
-                overall_weight=overall_weight,
-                fallback_score=fallback_score,
-            )
-        )
-        return build_vlm_sample_state(
-            score=score,
-            raw_response=raw_response,
-            parse_mode="structured_json",
-            segment_scores=segment_scores,
-            overall_score=overall_score,
-            segment_component=segment_component,
-            segment_prompt_weights=prompt_weights,
-            segment_weighting_mode=segment_weighting_mode,
+    segment_scores, overall_score = parse_structured_scores(
+        raw_response,
+        expected_segments=expected_segments,
+    )
+    score, segment_component, prompt_weights, segment_weighting_mode = (
+        compute_weighted_vlm_score(
+            segment_scores,
+            overall_score,
+            sample=sample,
+            config=config,
             segment_weight=segment_weight,
             overall_weight=overall_weight,
-            num_segments=expected_segments,
+            fallback_score=fallback_score,
         )
-    except Exception:
-        score = parse_legacy_score(raw_response)
-        return build_vlm_sample_state(
-            score=score,
-            raw_response=raw_response,
-            parse_mode="legacy_score",
-            segment_weighting_mode="legacy_direct",
-            segment_weight=segment_weight,
-            overall_weight=overall_weight,
-            num_segments=expected_segments,
-        )
+    )
+    return build_vlm_sample_state(
+        score=score,
+        raw_response=raw_response,
+        parse_mode="structured_json",
+        segment_scores=segment_scores,
+        overall_score=overall_score,
+        segment_component=segment_component,
+        segment_prompt_weights=prompt_weights,
+        segment_weighting_mode=segment_weighting_mode,
+        segment_weight=segment_weight,
+        overall_weight=overall_weight,
+        num_segments=expected_segments,
+    )
 
 
 def upgrade_vlm_cache_state(
@@ -265,6 +262,14 @@ def upgrade_vlm_cache_state(
     raw_response = sample_state.get("raw_response")
     if not raw_response:
         return None
+
+    if sample_state.get("parse_mode") == "legacy_score":
+        return build_vlm_sample_state(
+            score=parse_legacy_score(raw_response, legacy_cache=True),
+            raw_response=raw_response, parse_mode="legacy_score",
+            segment_weighting_mode="legacy_direct", segment_weight=segment_weight,
+            overall_weight=overall_weight, num_segments=len(sample["prompts"]),
+        )
 
     refreshed_state = parse_vlm_response_with_details(
         raw_response,
@@ -301,7 +306,9 @@ def split_vlm_cached_samples(
     for sample in eval_data:
         sample_id = sample["sample_id"]
         sample_state = metric_cache.load_sample_state(sample_id)
-        if not isinstance(sample_state, dict) or "score" not in sample_state:
+        if (not isinstance(sample_state, dict) or "score" not in sample_state
+                or sample_state.get("status") == "failed"
+                or sample_state.get("parse_mode") == "request_failed"):
             pending_samples.append(sample)
             continue
 

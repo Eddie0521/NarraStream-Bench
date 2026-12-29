@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 from threading import local
 
 from narrastream_bench.models.vlm_client import VLMClient
@@ -41,11 +42,12 @@ def _extract_json(text: str):
         raise
 
 
-def _normalize_score(value):
-    score = float(value)
-    if 0.0 <= score <= 1.0:
-        return max(0.0, min(1.0, score))
-    return max(0.0, min(1.0, score / 100.0))
+def _normalize_score(value, *, legacy=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("Expected finite numeric score")
+    if legacy and not 0 <= value <= 1:
+        raise ValueError("Legacy fractional score outside [0,1]")
+    return max(0.0, min(1.0, value if legacy else value / 100.0))
 
 
 def _build_scoring_prompt(extracted_payload):
@@ -81,7 +83,7 @@ def _build_scoring_prompt(extracted_payload):
 {{"entity_results":[{{"presence":82,"attribute_match":74}}]}}"""
 
 
-def _normalize_entity_results(entity_results, expected_entities):
+def _normalize_entity_results(entity_results, expected_entities, *, legacy=False):
     if not isinstance(entity_results, list):
         raise ValueError("entity_results must be a list")
     if len(entity_results) != len(expected_entities):
@@ -95,9 +97,9 @@ def _normalize_entity_results(entity_results, expected_entities):
         if not isinstance(raw_result, dict):
             raise ValueError("Each entity result must be an object")
 
-        presence = _normalize_score(raw_result.get("presence"))
+        presence = _normalize_score(raw_result.get("presence"), legacy=legacy)
         if expected_entity.get("attributes"):
-            attribute_match = _normalize_score(raw_result.get("attribute_match"))
+            attribute_match = _normalize_score(raw_result.get("attribute_match"), legacy=legacy)
         else:
             attribute_match = 1.0 if presence > 0 else 0.0
 
@@ -111,11 +113,12 @@ def _normalize_entity_results(entity_results, expected_entities):
     return normalized_results
 
 
-def _parse_segment_assessment(raw_text, expected_entities):
+def _parse_segment_assessment(raw_text, expected_entities, *, legacy=False):
     payload = _extract_json(raw_text)
     return _normalize_entity_results(
         payload.get("entity_results"),
         expected_entities,
+        legacy=legacy,
     )
 
 
@@ -163,15 +166,18 @@ def _score_segment_individually(
     expected_entities,
     frames_per_segment,
     max_tokens,
+    legacy=False,
 ):
     raw_text = vlm.evaluate_segments(
         [segment_path],
-        _build_scoring_prompt(extracted_payload),
+        _build_scoring_prompt(extracted_payload) + (
+            "\n以上百分制分数均除以100，输出0到1之间的小数。" if legacy else ""
+        ),
         frames_per_segment=frames_per_segment,
         response_format={"type": "json_object"},
         max_tokens=max_tokens,
     )
-    entity_results = _parse_segment_assessment(raw_text, expected_entities)
+    entity_results = _parse_segment_assessment(raw_text, expected_entities, legacy=legacy)
     return raw_text, entity_results
 
 
@@ -219,6 +225,7 @@ def _score_segment_task(
             expected_entities=task["expected_entities"],
             frames_per_segment=frames_per_segment,
             max_tokens=max_tokens,
+            legacy=get_metric_aggregation_config("entity_grounding", config).get("legacy_fraction") is True,
         )
         segment_entity_score = _compute_entity_component(entity_results)
         score = _compute_segment_score(segment_entity_score)
@@ -266,8 +273,7 @@ def compute_entity_grounding(eval_data, device, config=None, path_config=None, *
         config=config,
     )
     metric_cfg = get_metric_aggregation_config("entity_grounding", config)
-    fallback_score = float(metric_cfg.get("fallback_score", 0.5))
-    empty_entity_score = float(metric_cfg.get("empty_entity_score", fallback_score))
+    empty_entity_score = float(metric_cfg.get("empty_entity_score", 0.5))
     frames_per_segment = (
         (config or {}).get("evaluation", {}).get("vlm_frames_per_segment", 5)
     )
@@ -296,7 +302,7 @@ def compute_entity_grounding(eval_data, device, config=None, path_config=None, *
             prompts = sample["prompts"]
             segment_paths = sample["segment_paths"]
             pair_count = min(len(prompts), len(segment_paths))
-            scores = [fallback_score] * pair_count
+            scores = [None] * pair_count
             sample_payloads[sample_id] = {
                 "sample": sample,
                 "scores": scores,
@@ -346,18 +352,6 @@ def compute_entity_grounding(eval_data, device, config=None, path_config=None, *
                     print(
                         "Entity extraction failed for sample "
                         f"{task['sample_id']} segment {task['index'] + 1}: {exc}"
-                    )
-                    sample_payloads[task["sample_id"]]["scores"][task["index"]] = (
-                        fallback_score
-                    )
-                    metric_cache.save_item_state(
-                        "segments",
-                        task["sample_id"],
-                        task["index"],
-                        {
-                            "score": fallback_score,
-                            "error": str(exc),
-                        },
                     )
                     continue
 
@@ -425,19 +419,12 @@ def compute_entity_grounding(eval_data, device, config=None, path_config=None, *
                     "Entity Grounding failed for sample "
                     f"{task['sample_id']} segment {task['index'] + 1}: {exc}"
                 )
-                sample_payloads[task["sample_id"]]["scores"][task["index"]] = fallback_score
-                metric_cache.save_item_state(
-                    "segments",
-                    task["sample_id"],
-                    task["index"],
-                    {
-                        "score": fallback_score,
-                        "error": str(exc),
-                        "extracted_payload": task["extracted_payload"],
-                    },
-                )
 
     for sample_id, payload in sample_payloads.items():
+        failures = payload["scores"].count(None)
+        if failures or not payload["scores"]:
+            results[sample_id] = {"status": "failed", "failed_segments": failures}
+            continue
         sample_score = aggregate_metric_scores(
             "entity_grounding",
             payload["scores"],

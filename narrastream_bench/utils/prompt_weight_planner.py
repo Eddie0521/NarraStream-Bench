@@ -128,11 +128,9 @@ def _normalize_importance(raw_importance, expected_len):
 
     values = []
     for item in raw_importance:
-        try:
-            value = int(item)
-        except (TypeError, ValueError):
+        if type(item) is not int or not 1 <= item <= 100:
             return None
-        values.append(max(1, min(100, value)))
+        values.append(item)
 
     total = sum(values)
     if total <= 0:
@@ -148,19 +146,14 @@ def _load_cache(cache_path: Path, expected_len: int):
     except Exception:
         return None
 
-    weights = payload.get("weights")
-    if (
-        not isinstance(weights, list)
-        or len(weights) != expected_len
-        or not all(isinstance(weight, (int, float)) for weight in weights)
-    ):
-        return None
-    return [float(weight) for weight in weights]
+    return _normalize_importance(payload.get("segment_importance"), expected_len)
 
 
-def _save_cache(cache_path: Path, segment_importance, weights):
+def _save_cache(cache_path: Path, segment_importance, weights, attempts):
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
+        "attempts": attempts,
+        "retry_count": attempts - 1,
         "planner_version": PROMPT_WEIGHT_PLANNER_VERSION,
         "segment_importance": segment_importance,
         "weights": weights,
@@ -180,7 +173,8 @@ def get_prompt_segment_weights(prompts, config=None):
         config=config,
         service_name=planner_cfg["service_name"],
     )
-    cache_key = _cache_key(prompts, service_config.model)
+    cache_key = _cache_key(prompts, [service_config.model, service_config.base_url,
+                                     _planner_prompt(prompts), (config or {}).get("_signature")])
     if cache_key in _MEMORY_CACHE:
         return _MEMORY_CACHE[cache_key]
 
@@ -201,7 +195,11 @@ def get_prompt_segment_weights(prompts, config=None):
     )
     label = f"prompt_weight_planner segments={len(prompts)} cache={cache_key[:8]}"
 
+    attempts = 0
+
     def _request_and_parse():
+        nonlocal attempts
+        attempts += 1
         response = client.chat.completions.create(
             model=service_config.model,
             messages=[{"role": "user", "content": _planner_prompt(prompts)}],
@@ -228,6 +226,6 @@ def get_prompt_segment_weights(prompts, config=None):
         retryable=lambda exc: True,
     )
 
-    _save_cache(cache_path, segment_importance, weights)
+    _save_cache(cache_path, segment_importance, weights, attempts)
     _MEMORY_CACHE[cache_key] = weights
     return weights

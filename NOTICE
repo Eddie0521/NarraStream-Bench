@@ -1,16 +1,17 @@
-NarraStream-Bench includes code adapted from third-party projects.
+Original NarraStream-Bench code is MIT. Third-party terms apply separately.
 
 - `narrastream_bench/third_party/raft/` contains RAFT runtime code under
   BSD-3-Clause terms.
 - `narrastream_bench/third_party/amt/` contains AMT runtime code under
-  Creative Commons Attribution-NonCommercial 4.0 terms.
+  Creative Commons Attribution-NonCommercial 4.0 (CC BY-NC 4.0; noncommercial only).
 - `narrastream_bench/third_party/languagebind/` contains LanguageBind runtime
-  code. See its bundled license.
+  code under MIT terms.
 - `narrastream_bench/third_party/vtss/` contains VTSS inference code adapted
-  from IVEBench.
-- `narrastream_bench/third_party/dino_vit.py` is adapted from DINO.
+  from IVEBench. No separate VTSS license is bundled; verify upstream rights
+  before redistribution. Do not assume the repository MIT grant applies.
+- `narrastream_bench/third_party/dino_vit.py` is adapted from DINO (Apache-2.0).
 - `narrastream_bench/utils/video_primitives.py` includes helpers adapted from
-  VBench.
+  VBench (Apache-2.0; see third_party/VBENCH_LICENSE).
 
 External model checkpoints are not bundled with this repository. Users must
 download them separately and comply with the upstream licenses.

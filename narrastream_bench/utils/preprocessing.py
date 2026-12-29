@@ -2,7 +2,9 @@
 import os
 import json
 import re
-import time
+from pathlib import Path
+
+from narrastream_bench.utils.integrity import digest, fingerprint, signature, validate_samples
 
 from tqdm import tqdm
 
@@ -36,6 +38,8 @@ def split_video_to_segments(video_path, output_dir, segment_duration=10):
 
     os.makedirs(output_dir, exist_ok=True)
     cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened() or segment_duration <= 0:
+        raise ValueError(f"Invalid video or duration: {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0:
         fps = 30  # fallback
@@ -55,6 +59,8 @@ def split_video_to_segments(video_path, output_dir, segment_duration=10):
         
         path = os.path.join(output_dir, f"seg_{idx}.mp4")
         out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+        if not out.isOpened():
+            raise OSError(f"Cannot write segment {path}")
         for f in frames:
             out.write(f)
         out.release()
@@ -83,80 +89,94 @@ def parse_prompts_file(path):
     return samples
 
 
-def prepare_evaluation_data(video_dir, prompts_file, output_dir, segment_duration=10):
-    """准备评估数据"""
-    os.makedirs(output_dir, exist_ok=True)
-    samples = parse_prompts_file(prompts_file)
-    eval_data = []
-    total_samples = len(samples)
-
-    print(
-        "Preparing evaluation data: "
-        f"samples={total_samples}, output_dir={output_dir}, segment_duration={segment_duration}s",
-        flush=True,
-    )
-
-    sample_named_paths = [
-        os.path.join(video_dir, f"sample_{idx}.mp4")
-        for idx in range(len(samples))
-    ]
-    use_legacy_sample_names = any(os.path.exists(path) for path in sample_named_paths)
-
-    if use_legacy_sample_names:
-        video_paths = sample_named_paths
-        print("Using legacy sample_{idx}.mp4 naming.", flush=True)
+def pair_videos(video_dir, samples, manifest=None, allow_partial=False):
+    paths = _discover_video_files(video_dir)
+    entries = {}
+    if manifest:
+        for item in parse_prompts_file(str(manifest)):
+            idx = item["sample_id"]
+            if type(idx) is not int or not 0 <= idx < len(samples) or idx in entries:
+                raise ValueError(f"Invalid or duplicate sample_id: {idx}")
+            if item["prompt_hash"] != digest(samples[idx]["prompts"]):
+                raise ValueError(f"Prompt mismatch at {idx}")
+            path = (Path(video_dir) / item["video_path"]).resolve(strict=True)
+            switches = item.get("switch_frames")
+            if switches is not None and (
+                not isinstance(switches, list) or len(switches) != 5
+                or any(type(x) is not int or x <= 0 for x in switches)
+                or sorted(set(switches)) != switches
+            ):
+                raise ValueError(f"Invalid switch_frames at {idx}")
+            entries[idx] = (str(path), switches)
     else:
-        video_paths = _discover_video_files(video_dir)
-        if len(video_paths) != len(samples):
-            raise ValueError(
-                f"Found {len(video_paths)} video files in {video_dir}, "
-                f"but prompts file contains {len(samples)} samples. "
-                "Please make them match."
-            )
-        print(f"Using sorted video files from {video_dir}.", flush=True)
+        names = [Path(path).name for path in paths]
+        ranked = any(re.match(r"rank\d+-", name, re.I) for name in names)
+        indexed = any(name.lower().startswith("sample_") for name in names)
+        if not (ranked or indexed) and len(paths) != len(samples):
+            raise ValueError("Cannot infer missing natural-order IDs; supply a manifest")
+        for pos, (name, path) in enumerate(zip(names, paths)):
+            idx = pos
+            if ranked or indexed:
+                pattern = r"rank\d+-(\d+)-.+\.mp4" if ranked else r"sample_(\d+)\.mp4"
+                match = re.fullmatch(pattern, name, re.I)
+                if not match:
+                    raise ValueError(f"Mixed or ambiguous filenames: {name}")
+                idx = int(match[1])
+            if idx >= len(samples) or idx in entries:
+                raise ValueError(f"Duplicate or unexpected index: {idx}")
+            entries[idx] = (str(Path(path).resolve()), None)
+    bound = {path for path, _ in entries.values()}
+    if len(bound) != len(entries) or (not allow_partial and (
+        len(entries) != len(samples) or len(paths) != len(samples)
+        or bound != {str(Path(path).resolve()) for path in paths}
+    )):
+        raise ValueError("Video count or mapping mismatch")
+    return entries
 
-    progress = tqdm(
-        total=total_samples,
-        desc="Preprocess samples",
-        unit="sample",
-    )
-    for idx, sample in enumerate(samples):
-        video_path = video_paths[idx]
-        sample_label = f"{idx + 1}/{total_samples}"
-        video_name = os.path.basename(video_path)
-        if not os.path.exists(video_path):
-            tqdm.write(
-                f"[preprocess] sample {sample_label} missing: video={video_name} path={video_path}",
-            )
-            progress.update(1)
-            continue
 
-        seg_dir = os.path.join(output_dir, f"sample_{idx}")
-        tqdm.write(
-            f"[preprocess] sample {sample_label} start: video={video_name} -> {seg_dir}",
-        )
-        started_at = time.monotonic()
-        segment_paths = split_video_to_segments(video_path, seg_dir, segment_duration)
-        elapsed = time.monotonic() - started_at
-        tqdm.write(
-            f"[preprocess] sample {sample_label} done: segments={len(segment_paths)}, elapsed={elapsed:.1f}s",
-        )
-        progress.set_postfix_str(
-            f"last={video_name}, segments={len(segment_paths)}",
-        )
-        progress.update(1)
+def prepare_evaluation_data(video_dir, prompts_file, output_dir, segment_duration=10,
+                            *, manifest=None, allow_partial=False, config=None, paths=None):
+    samples = parse_prompts_file(str(prompts_file))
+    entries = pair_videos(video_dir, samples, manifest, allow_partial)
+    config = config or {}
+    sources = {i: fingerprint(path) for i, (path, _) in entries.items()}
+    key = signature(config, samples, entries, sources, segment_duration, paths, allow_partial)
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    target = output / "eval_data.json"
+    marker = output / ".preprocess_signature"
+    if marker.exists() and target.exists():
+        cached = json.loads(target.read_text())
+        try:
+            files = validate_samples(cached, allow_partial)
+            if marker.read_text() == digest([key, cached, files]):
+                print(f"Reusing verified preprocessing: {key}")
+                return cached
+        except (ValueError, OSError):
+            pass
 
-        eval_data.append({
-            'sample_id': idx,
-            'prompts': sample['prompts'],
-            'segment_paths': segment_paths,
-            'source_video': video_path,
+    target.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    data = []
+    for idx in tqdm(sorted(entries), desc="Preprocessing"):
+        video, switches = entries[idx]
+        prompts = samples[idx]["prompts"]
+        if not isinstance(prompts, list) or not all(isinstance(p, str) and p.strip() for p in prompts):
+            raise ValueError(f"Invalid prompts at {idx}")
+        segments = split_video_to_segments(video, str(output.resolve() / f"sample_{idx}"), segment_duration)
+        if allow_partial:
+            count = min(len(prompts), len(segments))
+            if not count:
+                continue
+            prompts, segments = prompts[:count], segments[:count]
+        data.append({
+            "sample_id": idx, "prompts": prompts, "segment_paths": segments,
+            "source_video": video, "source_fingerprint": sources[idx],
+            "switch_frames": switches, "expected_count": len(samples),
+            "diagnostic": allow_partial, "preprocess_signature": key,
         })
-    progress.close()
-
-    output_json = os.path.join(output_dir, 'eval_data.json')
-    with open(output_json, 'w') as f:
-        json.dump(eval_data, f, indent=2, ensure_ascii=False)
-
-    print(f"Processed {len(eval_data)} samples -> {output_json}", flush=True)
-    return eval_data
+    files = validate_samples(data, allow_partial)
+    target.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    marker.write_text(digest([key, data, files]))
+    print(f"Processed {len(data)}/{len(samples)} samples; diagnostic={allow_partial}, signature={key}")
+    return data

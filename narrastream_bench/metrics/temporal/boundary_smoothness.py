@@ -29,6 +29,22 @@ def _ensure_metric_cache_version(config, metric_name, default_cache_version):
     return config_copy
 
 
+def boundary_segments(sample, mode, path_config=None):
+    if mode == "fixed":
+        return load_segments(sample["segment_paths"], path_config=path_config)
+    if mode != "switch":
+        raise ValueError("Unknown boundary_mode")
+    switches = sample.get("switch_frames")
+    if not switches or len(switches) != len(sample["segment_paths"]) - 1:
+        raise ValueError("Switch-aligned BS requires one switch per boundary")
+    frames, = load_segments([sample["source_video"]], path_config=path_config)
+    cuts = [0, *switches, len(frames)]
+    if any(type(i) is not int for i in cuts) or cuts != sorted(set(cuts)):
+        raise ValueError("Switch frames must be strictly increasing inside video")
+    return [frames[a:b] for a, b in zip(cuts, cuts[1:])]
+
+
+
 def _window_frames(frames, window_size, take_from_end=False):
     if not frames:
         return []
@@ -260,7 +276,7 @@ def compute_boundary_smoothness(eval_data, device, config=None, path_config=None
                 missing_transition_indices.append(i)
 
         segments = (
-            load_segments(segment_paths, path_config=path_config)
+            boundary_segments(sample, metric_cfg.get("boundary_mode", "fixed"), path_config)
             if missing_transition_indices
             else None
         )
